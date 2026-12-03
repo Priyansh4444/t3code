@@ -15064,9 +15064,13 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "resume",
     "resume-started",
     "resume-untagged",
+    "queue-first",
+    "queue-manual-send",
+    "queue-manual-start",
     "queued-resume",
     "rearm",
     "snooze-race",
+    "new-thread",
     "archive",
     "replacement",
     "manual-snooze",
@@ -15210,6 +15214,44 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         (thread) => thread.id === threadId,
       )!;
       assert.isNull(limitRecoveryCommand(shell, false, DateTime.toEpochMillis(now)));
+      const sendFollowup = (ordinal: number, creationSource: "web" | "mobile") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`recovery:send:${scenario}:${ordinal}`),
+          threadId,
+          messageId: MessageId.make(`recovery:follow-up:${scenario}:${ordinal}`),
+          text: `Follow-up ${ordinal}`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: "auto",
+          createdBy: "user",
+          creationSource,
+        });
+      if (scenario === "queue-manual-send" || scenario === "queue-manual-start") {
+        yield* sendFollowup(1, "web");
+        const queued = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+        assert.equal(queued.status, "queued");
+        const sendNow = (when: "early" | "due") =>
+          orchestrator.dispatch({
+            type: "queued-run.start",
+            commandId: CommandId.make(`recovery:send-now:${when}`),
+            threadId,
+            runId: queued.id,
+          });
+        assert.equal((yield* sendNow("early").pipe(Effect.exit))._tag, "Failure");
+        yield* TestClock.adjust("1 minute");
+        if (scenario === "queue-manual-send") yield* sendFollowup(2, "mobile");
+        else yield* sendNow("due");
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(resumed.runs[1]?.id, queued.id);
+        assert.deepEqual(
+          resumed.runs.map((row) => row.status),
+          scenario === "queue-manual-send"
+            ? ["failed", "starting", "queued"]
+            : ["failed", "starting"],
+        );
+        return;
+      }
       if (scenario === "invalid-snooze") {
         const result = yield* orchestrator
           .dispatch({
@@ -15257,7 +15299,10 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         );
         return;
       }
-      const snooze = scenario === "wake" || scenario === "cancel-resume-keep-snooze";
+      const snooze =
+        scenario === "wake" ||
+        scenario === "cancel-resume-keep-snooze" ||
+        scenario === "queue-first";
       const autoResume = scenario !== "wake";
       const arm = limitRecoveryCommand(shell, autoResume, DateTime.toEpochMillis(now), snooze);
       assert(arm?.type === "thread.metadata.update" && arm.limitRecovery != null);
@@ -15332,6 +15377,39 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         snooze,
         requestId: armCommand.commandId,
       });
+      if (scenario === "new-thread") {
+        const newThreadId = ThreadId.make(`${threadId}:new`);
+        const messageId = MessageId.make(`${newThreadId}:first`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${newThreadId}:create`),
+          threadId: newThreadId,
+          projectId,
+          title: "New thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+          initialMessage: { messageId, text: "Start a new conversation.", attachments: [] },
+        });
+        const launched = yield* orchestrator.getThreadProjection(newThreadId);
+        assert.lengthOf(launched.runs, 1);
+        assert.deepInclude(launched.runs[0], {
+          userMessageId: messageId,
+          providerInstanceId: modelSelection.instanceId,
+          status: "starting",
+        });
+        const originalShell = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        assert.equal(originalShell.latestRunId, run.id);
+        assert.equal(originalShell.limitRecovery?.requestId, armCommand.commandId);
+        assert.isNotNull(limitRecoveryCommand(originalShell, true, Date.parse(resetAt)));
+        return;
+      }
       if (snooze)
         assert.equal(DateTime.toEpochMillis(armedShell.snoozedUntil!), Date.parse(resetAt));
       if (scenario === "cancel-resume-keep-snooze") {
@@ -15431,6 +15509,17 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         });
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
       }
+      if (scenario === "queue-first") {
+        yield* sendFollowup(1, "web");
+        yield* sendFollowup(2, "mobile");
+        const queued = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          queued.runs.map((run) => run.status),
+          ["failed", "queued", "queued"],
+        );
+        assert.equal(queued.thread.limitRecovery?.requestId, armCommand.commandId);
+        assert.deepEqual(queued.thread.snoozedUntil, armedShell.snoozedUntil);
+      }
       assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));
       yield* orchestrator.dispatch({
         type: "message.dispatch",
@@ -15446,9 +15535,19 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       });
       assert.lengthOf(
         (yield* orchestrator.getThreadProjection(threadId)).runs,
-        scenario === "queued-resume" ? 2 : 1,
+        scenario === "queue-first" ? 3 : scenario === "queued-resume" ? 2 : 1,
       );
       yield* TestClock.adjust("1 minute");
+      if (scenario === "queue-first") {
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make("recovery:queue-first:manual-snooze"),
+          threadId,
+          snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 })),
+        });
+        yield* sendFollowup(3, "web");
+        assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
+      }
       const resume = limitRecoveryCommand(
         armedShell,
         true,
@@ -15575,6 +15674,51 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         yield* orchestrator.dispatch(resume);
       }
       const after = yield* orchestrator.getThreadProjection(threadId);
+      if (scenario === "queue-first") {
+        const first = before.runs[1]!;
+        const second = before.runs[2]!;
+        const third = before.runs[3]!;
+        assert.deepEqual(
+          after.runs.map((run) => [run.id, run.status]),
+          [
+            [run.id, "failed"],
+            [first.id, "starting"],
+            [second.id, "queued"],
+            [third.id, "queued"],
+          ],
+        );
+        assert.deepEqual(after.messages, before.messages);
+        assert.isNull(after.thread.snoozedUntil);
+        assert.isTrue(
+          after.turnItems.some(
+            (item) =>
+              item.type === "user_message" &&
+              item.runId === first.id &&
+              item.text === "Follow-up 1",
+          ),
+        );
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const starts = (yield* outbox.listByCommandId(resume!.commandId)).filter(
+          (effect) => effect.request.type === "provider-turn.start",
+        );
+        assert.deepEqual(
+          starts.map((effect) => effect.request),
+          [{ type: "provider-turn.start", runId: first.id }],
+        );
+        yield* (yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService).reconcile(
+          "startup",
+        );
+        const restarted = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        )!;
+        const retry = limitRecoveryCommand(restarted, true, Date.parse(resetAt));
+        assert(retry?.type === "message.dispatch");
+        assert.notEqual(retry.commandId, resume!.commandId);
+        yield* orchestrator.dispatch(retry);
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(resumed.runs.find((row) => row.id === first.id)?.status, "starting");
+        assert.deepEqual(resumed.messages, before.messages);
+      }
       if (
         scenario === "resume" ||
         scenario === "resume-started" ||
