@@ -429,6 +429,7 @@ export const make = Effect.gen(function* () {
       const bufferedMessageIds = new Set(
         queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
       );
+      const limitRecovery = projection.thread.limitRecovery;
       const retryableMessageIds = new Set(
         queuedMessages
           .filter(
@@ -439,6 +440,22 @@ export const make = Effect.gen(function* () {
               message.delegatedCompletion === undefined,
           )
           .map((message) => message.id),
+      );
+      const nonSyntheticMessageIds = new Set(
+        queuedMessages
+          .filter((message) => message.creationSource !== "server")
+          .map((message) => message.id),
+      );
+      const limitPromotions = new Set(
+        pendingRuns.flatMap((run) => {
+          if (
+            run.usageLimitContinuationOfRunId === undefined ||
+            !nonSyntheticMessageIds.has(run.userMessageId)
+          )
+            return [];
+          retryableMessageIds.add(run.userMessageId);
+          return [run.id];
+        }),
       );
       // A saved user message the provider never accepted stays available through the held queue.
       const retryableRuns = unstartedRuns.filter((run) =>
@@ -580,16 +597,21 @@ export const make = Effect.gen(function* () {
         });
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
-      const heldRuns = [
+      const restoredQueue = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
-      for (const [index, run] of heldRuns.entries()) {
+      for (const [index, run] of restoredQueue.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
-        if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const keepLimitDelivery =
+          run.queueHeld !== true &&
+          limitPromotions.has(run.id) &&
+          limitRecovery?.autoResume === true &&
+          limitRecovery.runId === run.usageLimitContinuationOfRunId;
+        if ((run.queueHeld === true || keepLimitDelivery) && retryableRuns.length === 0) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -600,7 +622,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: !keepLimitDelivery,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -608,10 +630,17 @@ export const make = Effect.gen(function* () {
       const unsentResumeRunIds = runs.flatMap((run) =>
         run.startedAt === null && run.usageLimitContinuationOfRunId !== undefined ? [run.id] : [],
       );
-      const limitRecovery = projection.thread.limitRecovery;
       // The unsent resume spent the worker's request id, so a fresh one lets it send again. An
       // untagged resume from an older server stays cancelled: its copy couldn't be hidden.
-      if (limitRecovery?.autoResume === true && unsentResumeRunIds.length > 0) {
+      if (
+        limitRecovery?.autoResume === true &&
+        (unsentResumeRunIds.length > 0 ||
+          retryableRuns.some(
+            (run) =>
+              limitPromotions.has(run.id) &&
+              run.usageLimitContinuationOfRunId === limitRecovery.runId,
+          ))
+      ) {
         events.push({
           id: yield* allocateEventId(),
           type: "thread.metadata-updated",
